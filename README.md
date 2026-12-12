@@ -9,7 +9,7 @@ The repository is also a Cargo workspace with two Rust crates:
 - `huawei-health-kit`: a typed async client for the API. Its directory also holds the spec files,
   so that the published crate can include them.
 - `huawei-health-kit-exporter`: a command-line tool that signs in with a HUAWEI ID and exports that
-  user's health data as JSON.
+  user's health data as JSON, or syncs it into Google Sheets.
 
 ## Rust client
 
@@ -74,6 +74,63 @@ the access token as needed, and signs in first if there is no stored sign-in.
 with `--data-type`. It writes `data-collectors.json` plus `sample-sets.jsonl`, `health-records.jsonl`
 and `activity-records.jsonl`, with one API object per line. A query that fails, for example for a
 scope the user did not grant, is reported and skipped. Run with `--help` for all options.
+
+### Syncing to Google Sheets
+
+`sync-sheets` appends the data to Google Sheets in your own Google account, and only adds what is
+new on later runs, so it can run every day:
+
+- **One spreadsheet per year** ("Huawei Health 2026"), created automatically. A spreadsheet holds
+  at most 10 million cells, and minute-by-minute heart rate alone fills a few million per year.
+- **One sheet per data type** (`continuous.steps.delta`, `continuous.heart_rate`,
+  `health.record.sleep`, ...), with a header row and one column per field; fields that show up
+  later become new columns. Activity records go to `activity-records`, with their summary fields
+  as columns. `data-collectors` names the device or app behind each `collector` ID.
+- Times are local times of the computer the sync runs on; numbers are numbers, so the sheets work
+  with formulas, pivot tables and charts directly.
+- **Incremental**: each run continues where the last one ended, going back `--overlap` days
+  (default 3) to catch data the watch uploaded late; rows already written are skipped. Rows are
+  appended in large batches, and rate limit errors are retried, so a run makes a handful of
+  requests per data type. A query that fails is fetched again on the next run.
+
+What was synced, and to which spreadsheets, is kept in `sheets-state.json` next to the token file
+(change it with `--state-file`). Run the sync from one computer, or copy that file along with it.
+Sub-samples of health records (such as sleep stages) and activity record details are not synced;
+use `export` for those.
+
+Set up Google access once:
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable
+   the **Google Sheets API**.
+2. Under **Google Auth Platform**, configure the consent screen (user type External, add yourself
+   as a test user), then add the scope `.../auth/drive.file`. Under **Audience**, set the
+   publishing status to **In production**: in "Testing", Google expires the sign-in after 7 days.
+   `drive.file` (access only to files the app creates) is not a sensitive scope, so no
+   verification is needed; Google shows an "unverified app" notice that you can accept.
+3. Under **Clients**, create an OAuth client of type **Desktop app**, and add its credentials to
+   `.env`:
+
+   ```sh
+   GOOGLE_CLIENT_ID=...apps.googleusercontent.com
+   GOOGLE_CLIENT_SECRET=...
+   ```
+
+Then:
+
+```sh
+cargo run --release -p huawei-health-kit-exporter -- sync-sheets --since 2025-01-01  # first sync, with history
+cargo run --release -p huawei-health-kit-exporter -- sync-sheets                     # later: only what is new
+```
+
+The first run signs in to Huawei and Google in the browser, if needed, and prints the links to the
+spreadsheets. To sync every day, build once (`cargo build --release`) and add a cron job such as:
+
+```sh
+0 7 * * * cd /path/to/huawei-health-kit-exporter && target/release/huawei-health-kit-exporter sync-sheets >> sync.log 2>&1
+```
+
+The Huawei sign-in lasts 180 days from the last `login`; the Google one does not expire while the
+app is in production and you use it at least every six months.
 
 ## Regenerating
 

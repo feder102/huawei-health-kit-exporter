@@ -6,9 +6,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Downloading the user's data with the `huawei-health-kit` client, into JSON files.
+//! Downloading the user's data with the `huawei-health-kit` client, into a [`Sink`]: JSON files
+//! ([`JsonDir`]) or Google Sheets ([`crate::sheets`]).
 //!
-//! The output directory gets:
+//! For JSON, the output directory gets:
 //!
 //! - `data-collectors.json`: every data collector (data source) of the user, as one JSON array.
 //! - `sample-sets.jsonl`: sampling data (steps, heart rate, ...), one sample set per line. Each
@@ -18,15 +19,17 @@
 //!
 //! Every query covers at most 31 days, the API's limit, so the period is split into windows.
 //! A failed query is reported and skipped, so that one inaccessible data type does not stop the
-//! export.
+//! export. The sink is told, so that it can avoid recording the period as done.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use huawei_health_kit::{DataCollector, HttpClient, data_types};
+use huawei_health_kit::{
+    ActivityRecord, DataCollector, HealthRecord, HttpClient, SampleSet, data_types,
+};
 
 use crate::auth::Session;
 use serde::Serialize;
@@ -41,12 +44,29 @@ const PAGE_SIZE: i32 = 2000;
 /// records (source type 2).
 const ALL_SOURCE_TYPES: [i32; 6] = [0, 1, 2, 3, 4, 5];
 
+/// The stream name of activity records, for [`Sink::failed`]. Other streams are named by their
+/// data collector ID.
+pub const ACTIVITY_STREAM: &str = "activity-records";
+
 pub struct Options<'a> {
     pub since: DateTime<Utc>,
     pub until: DateTime<Utc>,
-    pub out_dir: &'a Path,
     /// Only export these data types. Empty: export all.
     pub data_types: &'a [String],
+}
+
+/// Where downloaded data goes. The `write` methods may buffer; [`Sink::flush`] is called after
+/// each data collector and at the end.
+#[allow(async_fn_in_trait)]
+pub trait Sink {
+    fn collectors(&mut self, collectors: &[DataCollector]) -> Result<()>;
+    fn sample_set(&mut self, set: &SampleSet) -> Result<()>;
+    fn health_record(&mut self, collector_id: &str, record: &HealthRecord) -> Result<()>;
+    fn activity_record(&mut self, record: &ActivityRecord) -> Result<()>;
+    /// A query for `stream` (a data collector ID or [`ACTIVITY_STREAM`]) failed: its data from
+    /// `start` on is incomplete. Queries run in time order, per stream.
+    fn failed(&mut self, stream: &str, start: DateTime<Utc>);
+    async fn flush(&mut self) -> Result<()>;
 }
 
 #[derive(Default)]
@@ -59,9 +79,7 @@ struct Summary {
     failed_queries: usize,
 }
 
-pub async fn export(session: &Session, options: &Options<'_>) -> Result<()> {
-    std::fs::create_dir_all(options.out_dir)
-        .with_context(|| format!("failed to create {}", options.out_dir.display()))?;
+pub async fn export(session: &Session, options: &Options<'_>, sink: &mut impl Sink) -> Result<()> {
     let windows = windows(options.since, options.until);
     let mut summary = Summary::default();
 
@@ -74,11 +92,9 @@ pub async fn export(session: &Session, options: &Options<'_>) -> Result<()> {
         })
         .collect();
     summary.collectors = collectors.len();
-    write_json(&options.out_dir.join("data-collectors.json"), &collectors)?;
+    sink.collectors(&collectors)?;
     eprintln!("Found {} data collectors.", collectors.len());
 
-    let mut sample_sets = JsonLines::create(&options.out_dir.join("sample-sets.jsonl"))?;
-    let mut health_records = JsonLines::create(&options.out_dir.join("health-records.jsonl"))?;
     for collector in &collectors {
         let Some(id) = collector.collector_id.as_deref() else {
             continue;
@@ -89,52 +105,47 @@ pub async fn export(session: &Session, options: &Options<'_>) -> Result<()> {
         let client = &session.client().await?;
         if data_types::HEALTH_RECORDS.contains(&data_type) {
             for (start, end) in &windows {
-                let result =
-                    download_health_records(client, id, *start, *end, &mut health_records).await;
+                let result = download_health_records(client, id, *start, *end, sink).await;
                 match result {
                     Ok(count) => summary.health_records += count,
-                    Err(error) => summary.failed(id, *start, *end, &error),
+                    Err(error) => summary.failed(sink, id, *start, *end, &error),
                 }
             }
         } else {
             for (start, end) in &windows {
-                let result = download_sample_sets(client, id, *start, *end, &mut sample_sets).await;
+                let result = download_sample_sets(client, id, *start, *end, sink).await;
                 match result {
                     Ok((sets, points)) => {
                         summary.sample_sets += sets;
                         summary.sample_points += points;
                     }
-                    Err(error) => summary.failed(id, *start, *end, &error),
+                    Err(error) => summary.failed(sink, id, *start, *end, &error),
                 }
             }
         }
+        sink.flush().await?;
     }
-    sample_sets.finish()?;
-    health_records.finish()?;
 
     if options.data_types.is_empty() {
         eprintln!("Downloading activity records ...");
-        let mut activity_records =
-            JsonLines::create(&options.out_dir.join("activity-records.jsonl"))?;
         let client = &session.client().await?;
         for (start, end) in &windows {
-            match download_activity_records(client, *start, *end, &mut activity_records).await {
+            match download_activity_records(client, *start, *end, sink).await {
                 Ok(count) => summary.activity_records += count,
-                Err(error) => summary.failed("activity records", *start, *end, &error),
+                Err(error) => summary.failed(sink, ACTIVITY_STREAM, *start, *end, &error),
             }
         }
-        activity_records.finish()?;
     }
+    sink.flush().await?;
 
     eprintln!(
-        "Exported {} data collectors, {} sample sets ({} sample points), {} health records and \
-         {} activity records to {}.",
+        "Downloaded {} data collectors, {} sample sets ({} sample points), {} health records \
+         and {} activity records.",
         summary.collectors,
         summary.sample_sets,
         summary.sample_points,
         summary.health_records,
         summary.activity_records,
-        options.out_dir.display()
     );
     if summary.failed_queries > 0 {
         eprintln!(
@@ -148,13 +159,15 @@ pub async fn export(session: &Session, options: &Options<'_>) -> Result<()> {
 impl Summary {
     fn failed(
         &mut self,
-        what: &str,
+        sink: &mut impl Sink,
+        stream: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         error: &anyhow::Error,
     ) {
         self.failed_queries += 1;
-        eprintln!("  warning: {what}, {start} to {end}: {error:#}");
+        eprintln!("  warning: {stream}, {start} to {end}: {error:#}");
+        sink.failed(stream, start);
     }
 }
 
@@ -184,7 +197,7 @@ async fn download_sample_sets(
     collector_id: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-    out: &mut JsonLines,
+    out: &mut impl Sink,
 ) -> Result<(usize, usize)> {
     // "startTime-endTime", both as 19-digit nanosecond timestamps.
     let sample_set_id = format!("{}-{}", nanos(start)?, nanos(end)?);
@@ -201,7 +214,7 @@ async fn download_sample_sets(
         if !page.sample_points.is_empty() {
             sets += 1;
             points += page.sample_points.len();
-            out.write(&page)?;
+            out.sample_set(&page)?;
         }
         match page.cursor {
             Some(next) if !next.is_empty() => cursor = Some(next),
@@ -216,7 +229,7 @@ async fn download_health_records(
     collector_id: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-    out: &mut JsonLines,
+    out: &mut impl Sink,
 ) -> Result<usize> {
     let mut count = 0;
     let mut cursor = None;
@@ -229,7 +242,7 @@ async fn download_health_records(
         }
         let page = request.send().await?;
         for record in &page.health_records {
-            out.write(record)?;
+            out.health_record(collector_id, record)?;
         }
         count += page.health_records.len();
         match page.cursor {
@@ -244,7 +257,7 @@ async fn download_activity_records(
     client: &HttpClient,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-    out: &mut JsonLines,
+    out: &mut impl Sink,
 ) -> Result<usize> {
     // Unlike the other APIs, this one takes milliseconds.
     let (start, end) = (
@@ -262,7 +275,7 @@ async fn download_activity_records(
         }
         let page = request.send().await?;
         for record in page.activity_record.iter().flatten() {
-            out.write(record)?;
+            out.activity_record(record)?;
             count += 1;
         }
         match (page.has_more_data, page.cursor) {
@@ -300,6 +313,63 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// A directory of JSON files, as described in the module docs.
+pub struct JsonDir {
+    dir: PathBuf,
+    sample_sets: JsonLines,
+    health_records: JsonLines,
+    /// Created with the first record, so that a run limited to data types has no such file.
+    activity_records: Option<JsonLines>,
+}
+
+impl JsonDir {
+    pub fn create(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            sample_sets: JsonLines::create(&dir.join("sample-sets.jsonl"))?,
+            health_records: JsonLines::create(&dir.join("health-records.jsonl"))?,
+            activity_records: None,
+        })
+    }
+}
+
+impl Sink for JsonDir {
+    fn collectors(&mut self, collectors: &[DataCollector]) -> Result<()> {
+        write_json(&self.dir.join("data-collectors.json"), &collectors)
+    }
+
+    fn sample_set(&mut self, set: &SampleSet) -> Result<()> {
+        self.sample_sets.write(set)
+    }
+
+    fn health_record(&mut self, _collector_id: &str, record: &HealthRecord) -> Result<()> {
+        self.health_records.write(record)
+    }
+
+    fn activity_record(&mut self, record: &ActivityRecord) -> Result<()> {
+        let file = match &mut self.activity_records {
+            Some(file) => file,
+            None => self
+                .activity_records
+                .insert(JsonLines::create(&self.dir.join("activity-records.jsonl"))?),
+        };
+        file.write(record)
+    }
+
+    fn failed(&mut self, _stream: &str, _start: DateTime<Utc>) {}
+
+    async fn flush(&mut self) -> Result<()> {
+        self.sample_sets.flush()?;
+        self.health_records.flush()?;
+        if let Some(file) = &mut self.activity_records {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
 /// A file with one JSON value per line.
 struct JsonLines(BufWriter<File>);
 
@@ -316,7 +386,7 @@ impl JsonLines {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
         self.0.flush()?;
         Ok(())
     }

@@ -6,7 +6,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Signs in with a HUAWEI ID and exports the user's Huawei Health data as JSON files.
+//! Signs in with a HUAWEI ID and exports the user's Huawei Health data as JSON files, or syncs it
+//! into Google Sheets.
 //!
 //! Configuration comes from the environment, or from a `.env` file:
 //!
@@ -18,9 +19,14 @@
 //!   ends up on.
 //! - `SCOPES` (optional): the scopes to request, separated by spaces or commas. By default, every
 //!   Health Kit read scope; the app must be approved for the scopes it requests.
+//! - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (for `sync-sheets` only): a Google OAuth client
+//!   of type "Desktop app".
 
 mod auth;
 mod export;
+mod google;
+mod sheets;
+mod table;
 
 use std::path::PathBuf;
 
@@ -60,6 +66,9 @@ enum Command {
     Login,
     /// Download health data into a directory of JSON files. Signs in first if needed.
     Export(ExportArgs),
+    /// Append new data to Google Sheets: one spreadsheet per year, one sheet per data type.
+    /// Continues where the last sync ended. Signs in to Huawei and Google first if needed.
+    SyncSheets(SyncArgs),
     /// Show whether the user has enabled Health Kit in the Huawei Health app, and which scopes
     /// they granted this app. Use it when the API answers 403.
     Status,
@@ -84,6 +93,33 @@ struct ExportArgs {
     /// Activity records are only exported without this option.
     #[arg(long = "data-type", value_name = "NAME")]
     data_types: Vec<String>,
+}
+
+#[derive(clap::Args)]
+struct SyncArgs {
+    /// Start of the period, as for `export`. Default: where the last sync ended, less
+    /// `--overlap`; for the first sync, 30 days before `--until`. Use an earlier date to add
+    /// older data.
+    #[arg(long, value_parser = parse_time)]
+    since: Option<DateTime<Utc>>,
+
+    /// End of the period, as for `export`. Default: now.
+    #[arg(long, value_parser = parse_time)]
+    until: Option<DateTime<Utc>>,
+
+    /// How many days before the end of the last sync to start, to pick up data the watch
+    /// uploaded late. Rows that were already written are skipped.
+    #[arg(long, default_value_t = 3, value_name = "DAYS")]
+    overlap: u32,
+
+    /// Where to keep the Google sign-in. By default, next to the HUAWEI ID sign-in.
+    #[arg(long)]
+    google_token_file: Option<PathBuf>,
+
+    /// Where to keep track of what was synced and to which spreadsheets. By default, next to
+    /// the HUAWEI ID sign-in.
+    #[arg(long)]
+    state_file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -128,10 +164,46 @@ async fn main() -> Result<()> {
             let options = export::Options {
                 since,
                 until,
-                out_dir: &args.out,
                 data_types: &args.data_types,
             };
-            export::export(&session, &options).await?;
+            let mut sink = export::JsonDir::create(&args.out)?;
+            export::export(&session, &options, &mut sink).await?;
+            eprintln!("Wrote the files to {}.", args.out.display());
+        }
+        Command::SyncSheets(args) => {
+            let google = google::GoogleAuth::new(
+                required_var("GOOGLE_CLIENT_ID")?,
+                required_var("GOOGLE_CLIENT_SECRET")?,
+                args.google_token_file
+                    .unwrap_or_else(|| google::default_token_file(&token_file)),
+            )?;
+            let state_file = args
+                .state_file
+                .unwrap_or_else(|| sheets::default_state_file(&token_file));
+            let state = sheets::State::load(&state_file)?;
+            let overlap = TimeDelta::days(args.overlap.into());
+            let until = args.until.unwrap_or_else(Utc::now);
+            let since = args
+                .since
+                .or_else(|| state.resume_from(overlap))
+                .unwrap_or(until - TimeDelta::days(30));
+            if since >= until {
+                bail!("--since ({since}) must be before --until ({until})");
+            }
+            state.check_period(since, until)?;
+            eprintln!("Syncing {since} to {until}.");
+            // Sign in to Google before the download, rather than after it.
+            google.access_token().await?;
+
+            let session = Session::new(oauth, token_file);
+            let options = export::Options {
+                since,
+                until,
+                data_types: &[],
+            };
+            let mut sink = sheets::SheetsSink::new(&google, state, state_file)?;
+            export::export(&session, &options, &mut sink).await?;
+            sink.finish(since, until, overlap).await?;
         }
     }
     Ok(())
