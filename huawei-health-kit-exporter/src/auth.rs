@@ -92,7 +92,7 @@ impl OAuthClient {
 
     /// Returns a valid access token, refreshing it or signing in again as needed.
     pub async fn access_token(&self, token_file: &Path) -> Result<String> {
-        let Some(mut token) = load_token(token_file)? else {
+        let Some(mut token) = load_token::<StoredToken>(token_file)? else {
             eprintln!("No stored sign-in found; signing in.");
             return Ok(self.login(token_file).await?.access_token);
         };
@@ -198,43 +198,7 @@ impl OAuthClient {
         let listener = TcpListener::bind((host, port))
             .await
             .with_context(|| format!("failed to listen on {host}:{port} for the redirect"))?;
-
-        eprintln!("Open this URL to sign in with your HUAWEI ID:\n\n  {authorize_url}\n");
-        if open::that(authorize_url.as_str()).is_err() {
-            eprintln!("(Could not open a browser; open the URL yourself.)");
-        }
-        eprintln!("Waiting for the redirect to {} ...", self.redirect_uri);
-
-        tokio::time::timeout(LOGIN_TIMEOUT, async {
-            loop {
-                let (stream, _) = listener.accept().await?;
-                let (read, mut write) = stream.into_split();
-                let mut request_line = String::new();
-                BufReader::new(read).read_line(&mut request_line).await?;
-                // "GET /callback?code=...&state=... HTTP/1.1"
-                let target = request_line.split_whitespace().nth(1).unwrap_or("/");
-                let url = self.redirect_uri.join(target)?;
-                if url.path() != self.redirect_uri.path() {
-                    // Not the redirect, e.g. the browser asking for /favicon.ico.
-                    write
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await?;
-                    continue;
-                }
-                let body = "<!DOCTYPE html><title>Huawei Health Kit exporter</title>\
-                    <p>The exporter received the redirect. Return to the terminal to see whether \
-                    the sign-in worked; you can close this window.</p>";
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                write.write_all(response.as_bytes()).await?;
-                return Ok(url);
-            }
-        })
-        .await
-        .map_err(|_| anyhow!("no redirect within {} minutes", LOGIN_TIMEOUT.as_secs() / 60))?
+        receive_redirect(&listener, &self.redirect_uri, authorize_url, "HUAWEI ID").await
     }
 
     /// For a redirect URI this program cannot serve: the user copies the URL they end up on.
@@ -306,6 +270,59 @@ impl OAuthClient {
     }
 }
 
+/// Opens `authorize_url` in the browser and serves `redirect_uri` on `listener` until the browser
+/// is redirected to it. Returns the URL of the redirect, with its query parameters.
+pub(crate) async fn receive_redirect(
+    listener: &TcpListener,
+    redirect_uri: &Url,
+    authorize_url: &Url,
+    account: &str,
+) -> Result<Url> {
+    eprintln!("Open this URL to sign in with your {account}:\n\n  {authorize_url}\n");
+    if open::that(authorize_url.as_str()).is_err() {
+        eprintln!("(Could not open a browser; open the URL yourself.)");
+    }
+    eprintln!("Waiting for the redirect to {redirect_uri} ...");
+
+    tokio::time::timeout(LOGIN_TIMEOUT, async {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let (read, mut write) = stream.into_split();
+            let mut request_line = String::new();
+            BufReader::new(read).read_line(&mut request_line).await?;
+            // "GET /callback?code=...&state=... HTTP/1.1"
+            let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+            let url = redirect_uri.join(target)?;
+            if url.path() != redirect_uri.path() {
+                // Not the redirect, e.g. the browser asking for /favicon.ico.
+                write
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                continue;
+            }
+            let body = "<!DOCTYPE html><title>Huawei Health Kit exporter</title>\
+                <p>The exporter received the redirect. Return to the terminal to see whether \
+                the sign-in worked; you can close this window.</p>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            write.write_all(response.as_bytes()).await?;
+            return Ok(url);
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "no redirect within {} minutes",
+            LOGIN_TIMEOUT.as_secs() / 60
+        )
+    })?
+}
+
 /// Signed-in access to the API: hands out clients with a current access token.
 pub struct Session {
     oauth: OAuthClient,
@@ -340,7 +357,7 @@ pub fn default_token_file() -> Result<PathBuf> {
     Ok(dir.join("huawei-health-kit-exporter").join("token.json"))
 }
 
-fn load_token(path: &Path) -> Result<Option<StoredToken>> {
+pub(crate) fn load_token<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read_to_string(path) {
         Ok(content) => serde_json::from_str(&content)
             .map(Some)
@@ -352,8 +369,8 @@ fn load_token(path: &Path) -> Result<Option<StoredToken>> {
     }
 }
 
-/// Writes the token file, readable only by the current user: it grants access to health data.
-fn save_token(path: &Path, token: &StoredToken) -> Result<()> {
+/// Writes a token file, readable only by the current user: it grants access to health data.
+pub(crate) fn save_token(path: &Path, token: &impl Serialize) -> Result<()> {
     use std::io::Write;
 
     if let Some(dir) = path.parent() {
@@ -380,7 +397,7 @@ fn save_token(path: &Path, token: &StoredToken) -> Result<()> {
 }
 
 /// A random `state`, to tie the redirect to this sign-in. Huawei allows `[0-9a-zA-Z:/.]` only.
-fn random_state() -> Result<String> {
+pub(crate) fn random_state() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random numbers available: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -396,7 +413,7 @@ fn is_loopback(url: &Url) -> bool {
         }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
